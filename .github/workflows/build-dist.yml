@@ -2,13 +2,16 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - 'src/**'
+      - 'test/**'
       - 'tsconfig.json'
       - 'package.json'
+      - 'package-lock.json'
+  # dev included so Dependabot PRs (which target dev) are built and tested too.
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
@@ -31,3 +34,5 @@ jobs:
       - run: npm ci --ignore-scripts
 
       - run: npm run build
+
+      - run: npm test
