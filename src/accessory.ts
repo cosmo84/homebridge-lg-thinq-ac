@@ -5,6 +5,7 @@ import {
 } from 'homebridge';
 import { LgThinQAcPlatform } from './platform';
 import { DeviceInfo, controlErrorDetail } from './api';
+import { isFiniteNumber } from './sanitize';
 import {
   AC_MODE,
   AC_OPERATION,
@@ -106,14 +107,15 @@ export class AirConditionerAccessory {
     this.service = this.accessory.getService(Service.HeaterCooler)
       ?? this.accessory.addService(Service.HeaterCooler);
 
-    this.service.setCharacteristic(Characteristic.Name, device.alias);
+    this.service.setCharacteristic(Characteristic.Name, device.alias || 'Air Conditioner');
 
     this.service.getCharacteristic(Characteristic.Active)
       .onGet(() =>
         this.state.isOn ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE,
       )
       .onSet(async (value: CharacteristicValue) => {
-        this.state.isOn = value === Characteristic.Active.ACTIVE;
+        const active = this.requireOneOf(value, [Characteristic.Active.INACTIVE, Characteristic.Active.ACTIVE]);
+        this.state.isOn = active === Characteristic.Active.ACTIVE;
         await this.sendControl('Power', {
           operation: { airConOperationMode: this.state.isOn ? AC_OPERATION.ON : AC_OPERATION.OFF },
         });
@@ -130,7 +132,15 @@ export class AirConditionerAccessory {
     targetModeChar
       .onGet(() => this.targetModeCharValue(this.state.lastConventionalMode))
       .onSet(async (value: CharacteristicValue) => {
-        switch (value) {
+        const target = this.requireOneOf(
+          value,
+          targetModeChar.props.validValues ?? [
+            Characteristic.TargetHeaterCoolerState.AUTO,
+            Characteristic.TargetHeaterCoolerState.HEAT,
+            Characteristic.TargetHeaterCoolerState.COOL,
+          ],
+        );
+        switch (target) {
           case Characteristic.TargetHeaterCoolerState.HEAT: this.state.mode = AC_MODE.HEAT; break;
           case Characteristic.TargetHeaterCoolerState.AUTO: this.state.mode = AC_MODE.AUTO; break;
           default: this.state.mode = AC_MODE.COOL;
@@ -152,12 +162,14 @@ export class AirConditionerAccessory {
       Characteristic.CoolingThresholdTemperature,
       Characteristic.HeatingThresholdTemperature,
     ]) {
-      this.service.getCharacteristic(char)
+      const thresholdChar = this.service.getCharacteristic(char);
+      thresholdChar
         .onGet(() => this.state.targetTempC)
         .onSet(async (value: CharacteristicValue) => {
-          this.state.targetTempC = value as number;
+          const temp = this.requireInRange(value, thresholdChar.props.minValue, thresholdChar.props.maxValue);
+          this.state.targetTempC = temp;
           await this.sendControl('Temperature', {
-            temperature: { targetTemperature: value },
+            temperature: { targetTemperature: temp },
           });
         });
     }
@@ -176,14 +188,16 @@ export class AirConditionerAccessory {
     // RotationSpeed and SwingMode are optional characteristics: only expose them
     // when the device supports them, and strip them from cached accessories that
     // no longer (or never did) support them so stale controls stop erroring.
-    if (caps.windStrength) {
+    // A profile can mark windStrength writable yet list no value we know how to
+    // send; then there is no usable speed to offer.
+    if (caps.windStrength && Object.keys(this.windStrengthPct).length > 0) {
       // minStep snaps the slider to the device's named speeds (e.g. 25 for a
       // LOW/MID/HIGH/AUTO device) instead of a 1-100 range we'd only round anyway.
       this.service.getCharacteristic(Characteristic.RotationSpeed)
         .setProps({ minValue: 0, maxValue: 100, minStep: windStrengthMinStep(this.windStrengthPct) })
-        .onGet(() => this.windStrengthPct[this.state.windStrength] ?? 100)
+        .onGet(() => this.windStrengthPctOf(this.state.windStrength))
         .onSet(async (value: CharacteristicValue) => {
-          const strength = pctToWindStrength(value as number, this.windStrengthPct);
+          const strength = pctToWindStrength(this.requireInRange(value, 0, 100), this.windStrengthPct);
           this.state.windStrength = strength;
           await this.sendControl('WindStrength', {
             airFlow: { windStrength: strength },
@@ -202,7 +216,10 @@ export class AirConditionerAccessory {
             : Characteristic.SwingMode.SWING_DISABLED,
         )
         .onSet(async (value: CharacteristicValue) => {
-          this.state.swingUpDown = value === Characteristic.SwingMode.SWING_ENABLED;
+          const swing = this.requireOneOf(
+            value, [Characteristic.SwingMode.SWING_DISABLED, Characteristic.SwingMode.SWING_ENABLED],
+          );
+          this.state.swingUpDown = swing === Characteristic.SwingMode.SWING_ENABLED;
           await this.sendControl('SwingMode', {
             windDirection: { [swingField]: this.state.swingUpDown },
           });
@@ -239,6 +256,36 @@ export class AirConditionerAccessory {
     // The queue tail must never reject, or nothing after a failure would ever run.
     this.controlQueue = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  /**
+   * HAP validates values sent by HomeKit controllers, but not values set from
+   * inside Homebridge (other plugins, automations, setValue()). These guards
+   * apply the same rules before anything is forwarded to LG.
+   */
+  private invalidValue(): Error {
+    const { HapStatusError, HAPStatus } = this.platform.api.hap;
+    return new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST);
+  }
+
+  private requireOneOf(value: CharacteristicValue, allowed: number[]): number {
+    const n = typeof value === 'boolean' ? Number(value) : value;
+    if (typeof n !== 'number' || !allowed.includes(n)) {
+      throw this.invalidValue();
+    }
+    return n;
+  }
+
+  private requireInRange(value: CharacteristicValue, min = -Infinity, max = Infinity): number {
+    if (!isFiniteNumber(value) || value < min || value > max) {
+      throw this.invalidValue();
+    }
+    return value;
+  }
+
+  /** HomeKit percentage for a wind strength; unknown values (only own keys count) map to 100. */
+  private windStrengthPctOf(strength: string): number {
+    return Object.hasOwn(this.windStrengthPct, strength) ? this.windStrengthPct[strength] : 100;
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -323,7 +370,7 @@ export class AirConditionerAccessory {
       this.updateState(state);
     } catch (err) {
       this.platform.log.error(
-        `[${this.device.deviceId}] Initial state fetch failed:`, (err as Error).message,
+        `[${this.device.deviceId}] Initial state fetch failed: ${controlErrorDetail(err)}`,
       );
     }
   }
@@ -331,14 +378,17 @@ export class AirConditionerAccessory {
   updateState(data: Record<string, unknown>) {
     const { Characteristic } = this.platform;
 
-    const jobMode      = nested(data, 'airConJobMode', 'currentJobMode') as string | undefined;
-    const operation    = nested(data, 'operation', 'airConOperationMode') as string | undefined;
-    const currentTemp  = nested(data, 'temperature', 'currentTemperature') as number | undefined;
-    const targetTemp   = nested(data, 'temperature', 'targetTemperature') as number | undefined;
-    const windStrength = nested(data, 'airFlow', 'windStrength') as string | undefined;
-    const swingUpDown  = this.caps.swingField
-      ? nested(data, 'windDirection', this.caps.swingField) as boolean | undefined
+    // Everything here comes from LG's cloud: values of the wrong type are ignored
+    // instead of being pushed into HomeKit.
+    const jobMode      = asString(nested(data, 'airConJobMode', 'currentJobMode'));
+    const operation    = asString(nested(data, 'operation', 'airConOperationMode'));
+    const currentTemp  = asNumber(nested(data, 'temperature', 'currentTemperature'));
+    const targetTemp   = asNumber(nested(data, 'temperature', 'targetTemperature'));
+    const windStrength = asString(nested(data, 'airFlow', 'windStrength'));
+    const swingRaw     = this.caps.swingField
+      ? nested(data, 'windDirection', this.caps.swingField)
       : undefined;
+    const swingUpDown  = typeof swingRaw === 'boolean' ? swingRaw : undefined;
 
     if (operation !== undefined) {
       this.state.isOn = operation === AC_OPERATION.ON;
@@ -376,7 +426,7 @@ export class AirConditionerAccessory {
     if (windStrength !== undefined && this.service.testCharacteristic(Characteristic.RotationSpeed)) {
       this.state.windStrength = windStrength;
       this.service.updateCharacteristic(
-        Characteristic.RotationSpeed, this.windStrengthPct[windStrength] ?? 100,
+        Characteristic.RotationSpeed, this.windStrengthPctOf(windStrength),
       );
     }
     if (swingUpDown !== undefined && this.service.testCharacteristic(Characteristic.SwingMode)) {
@@ -394,37 +444,49 @@ export class AirConditionerAccessory {
 function nested(obj: Record<string, unknown>, ...keys: string[]): unknown {
   let cur: unknown = obj;
   for (const k of keys) {
-    if (cur == null || typeof cur !== 'object') return undefined;
+    if (cur == null || typeof cur !== 'object' || !Object.hasOwn(cur, k)) return undefined;
     cur = (cur as Record<string, unknown>)[k];
   }
   return cur;
 }
 
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return isFiniteNumber(value) ? value : undefined;
+}
+
 /** Flattens a device profile's `property` (object, or array for multi-unit devices). */
 function properties(profile?: Record<string, unknown>): Record<string, unknown> {
   const p = profile?.['property'];
-  if (Array.isArray(p)) {
-    return Object.assign({}, ...p.filter(x => x && typeof x === 'object'));
+  // Copied key by key into a prototype-less object, so keys like "__proto__" in
+  // the profile stay plain data instead of changing what lookups resolve to.
+  const out: Record<string, unknown> = Object.create(null);
+  const parts = Array.isArray(p) ? p : [p];
+  for (const part of parts) {
+    if (part && typeof part === 'object' && !Array.isArray(part)) {
+      for (const [key, value] of Object.entries(part as Record<string, unknown>)) {
+        out[key] = value;
+      }
+    }
   }
-  if (p && typeof p === 'object') {
-    return p as Record<string, unknown>;
-  }
-  return {};
+  return out;
 }
 
 /** Returns whether `property.<resource>.<field>` is writable, plus its writable enum values. */
 function writable(
   props: Record<string, unknown>, resource: string, field: string,
 ): { isWritable: boolean; wValues?: string[] } {
-  const res = props[resource];
-  const f = res && typeof res === 'object'
-    ? (res as Record<string, unknown>)[field]
-    : undefined;
+  const f = nested(props, resource, field);
   if (!f || typeof f !== 'object') return { isWritable: false };
-  const mode = (f as Record<string, unknown>)['mode'];
+  const mode = nested(f as Record<string, unknown>, 'mode');
   const isWritable = Array.isArray(mode) && mode.includes('w');
-  const wValuesRaw = ((f as Record<string, unknown>)['value'] as Record<string, unknown> | undefined)?.['w'];
-  const wValues = Array.isArray(wValuesRaw) ? wValuesRaw.map(String) : undefined;
+  const wValuesRaw = nested(f as Record<string, unknown>, 'value', 'w');
+  const wValues = Array.isArray(wValuesRaw)
+    ? wValuesRaw.filter((v): v is string => typeof v === 'string')
+    : undefined;
   return { isWritable, wValues };
 }
 
@@ -432,17 +494,16 @@ function writable(
 function writableRange(
   props: Record<string, unknown>, resource: string, field: string,
 ): TempRange | undefined {
-  const res = props[resource];
-  const f = res && typeof res === 'object'
-    ? (res as Record<string, unknown>)[field]
-    : undefined;
-  if (!f || typeof f !== 'object') return undefined;
-  const w = ((f as Record<string, unknown>)['value'] as Record<string, unknown> | undefined)?.['w'];
-  if (!w || typeof w !== 'object' || typeof (w as Record<string, unknown>)['min'] !== 'number') {
+  const w = nested(props, resource, field, 'value', 'w');
+  if (!w || typeof w !== 'object') return undefined;
+  const { min, max, step } = w as Record<string, unknown>;
+  // HomeKit props need sane numbers: an inverted, non-finite or zero-step range
+  // is discarded in favour of the generic default bounds.
+  if (!isFiniteNumber(min) || !isFiniteNumber(max) || min > max) {
     return undefined;
   }
-  const { min, max, step } = w as { min: number; max: number; step?: number };
-  return { min, max, step: step ?? 0.5 };
+  const safeStep = isFiniteNumber(step) && step > 0 && step <= max - min ? step : 0.5;
+  return { min, max, step: safeStep };
 }
 
 function parseCapabilities(profile?: Record<string, unknown>): Capabilities {
