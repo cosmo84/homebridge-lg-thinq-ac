@@ -1,0 +1,78 @@
+name: Supply chain
+
+# Checks that every dependency is pinned by hash to the npm registry, carries a
+# valid registry signature, and has no known vulnerability. Runs when the
+# dependencies change, and monthly because new advisories appear for versions
+# that were clean when they were locked.
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/supply-chain.yml'
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/supply-chain.yml'
+  # Scheduled runs use the default branch (main).
+  schedule:
+    - cron: '0 6 3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Dependabot does not track this binary: bump version and checksum together,
+  # taking the checksum from osv-scanner_SHA256SUMS of the same release.
+  OSV_SCANNER_VERSION: v2.7.1
+  OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes; keep the token out of .git/config for later steps.
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      # An entry without an integrity hash is installed by `npm ci` without any
+      # check of its content, so the lockfile must pin every package.
+      - name: Every lockfile entry is pinned by hash to the npm registry
+        run: |
+          node <<'EOF'
+          const lock = require('./package-lock.json');
+          const bad = Object.entries(lock.packages)
+            .filter(([path, pkg]) => path && !pkg.link)
+            .filter(([, pkg]) => !pkg.integrity || !pkg.resolved?.startsWith('https://registry.npmjs.org/'));
+          for (const [path, pkg] of bad) {
+            console.log(`::error file=package-lock.json::${path} has resolved=${pkg.resolved} integrity=${pkg.integrity}`);
+          }
+          if (bad.length) process.exit(1);
+          console.log('All lockfile entries are pinned by hash.');
+          EOF
+
+      # Lockfile-exact install; dependency lifecycle scripts never run in CI.
+      - run: npm ci --ignore-scripts
+
+      - name: Registry signatures and provenance attestations
+        run: npm audit signatures
+
+      - name: Install osv-scanner (checksum-verified)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+
+      - name: Known vulnerabilities (OSV)
+        run: '"$RUNNER_TEMP/osv-scanner" scan source --lockfile package-lock.json'

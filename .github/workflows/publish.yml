@@ -25,6 +25,9 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes; keep the token out of .git/config for later steps.
+          persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -33,7 +36,12 @@ jobs:
           # A poisoned dependency cache could expose the OIDC token to the publish step.
           package-manager-cache: false
 
-      - run: npm install
+      # Lockfile-exact install; dependency lifecycle scripts never run in CI.
+      - run: npm ci --ignore-scripts
+
+      # Never build a release from a dependency the registry did not sign.
+      - name: Verify registry signatures
+        run: npm audit signatures
 
       - run: npm run build
 

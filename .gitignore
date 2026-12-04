@@ -2,3 +2,4 @@ node_modules/
 dist/
 CONTEXT.md
 openapi.json
+.DS_Store

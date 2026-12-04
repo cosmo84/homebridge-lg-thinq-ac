@@ -12,11 +12,21 @@ import { v4 as uuidv4 } from 'uuid';
 import { PLUGIN_NAME, PLATFORM_NAME } from './settings';
 import { AirConditionerAccessory } from './accessory';
 import { ThinQApi, DeviceInfo, httpStatus, isTransient } from './api';
+import { cleanText } from './sanitize';
 
 const AC_DEVICE_TYPE = 'DEVICE_AIR_CONDITIONER';
 const POLL_INTERVAL_MS = 60_000;
 // Upper bound for exponential backoff after repeated transient poll failures.
 const MAX_BACKOFF_MS = 15 * 60_000;
+const DEFAULT_COUNTRY = 'DE';
+// HAP refuses to bridge more than 149 accessories; no real account comes close.
+const MAX_DEVICES = 100;
+
+/** A loggable one-line message for anything that was thrown. */
+function errorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return cleanText(raw, 300) || 'unknown error';
+}
 
 interface BackoffState {
   failures: number;
@@ -32,6 +42,8 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
   private readonly deviceAccessories = new Map<string, AirConditionerAccessory>();
   private readonly backoff = new Map<string, BackoffState>();
   private pollTimer?: ReturnType<typeof setInterval>;
+  private polling = false;
+  private readonly configValid: boolean;
 
   constructor(
     public readonly log: Logger,
@@ -41,13 +53,33 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
     this.Service = api.hap.Service;
     this.Characteristic = api.hap.Characteristic;
 
-    this.thinqApi = new ThinQApi(
-      config['accessToken'] as string,
-      ((config['countryCode'] as string | undefined) ?? '').trim().toUpperCase() || 'DE',
-      uuidv4(),
-    );
+    const rawToken = config['accessToken'];
+    const accessToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+    // A token is sent verbatim as an HTTP header, so it must be a single printable token.
+    this.configValid = /^[\x21-\x7e]+$/.test(accessToken);
+    if (!this.configValid) {
+      this.log.error(
+        'No valid "accessToken" configured. Create a Personal Access Token at '
+        + 'https://connect-pat.lgthinq.com and add it to the plugin config. The plugin stays idle.',
+      );
+    }
 
-    this.api.on('didFinishLaunching', () => this.initialize());
+    const rawCountry = config['countryCode'];
+    let countryCode = typeof rawCountry === 'string' ? rawCountry.trim().toUpperCase() : '';
+    if (!/^[A-Z]{2}$/.test(countryCode)) {
+      if (countryCode !== '') {
+        this.log.warn(`Invalid countryCode in config, falling back to ${DEFAULT_COUNTRY}.`);
+      }
+      countryCode = DEFAULT_COUNTRY;
+    }
+
+    this.thinqApi = new ThinQApi(accessToken, countryCode, uuidv4());
+
+    this.api.on('didFinishLaunching', () => {
+      if (this.configValid) {
+        this.initialize().catch(err => this.log.error('Initialization failed:', errorMessage(err)));
+      }
+    });
     this.api.on('shutdown', () => {
       if (this.pollTimer) {
         clearInterval(this.pollTimer);
@@ -62,7 +94,9 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
   private async initialize() {
     await this.discoverDevices();
     if (this.deviceAccessories.size > 0) {
-      this.pollTimer = setInterval(() => this.pollAllDevices(), POLL_INTERVAL_MS);
+      this.pollTimer = setInterval(() => {
+        this.pollAllDevices().catch(err => this.log.error('Polling failed:', errorMessage(err)));
+      }, POLL_INTERVAL_MS);
     }
   }
 
@@ -70,59 +104,86 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
     let devices: DeviceInfo[];
     try {
       const all = await this.thinqApi.getDevices();
-      devices = all.filter(d => d.deviceType === AC_DEVICE_TYPE);
+      const seen = new Set<string>();
+      devices = all.filter(d => d.deviceType === AC_DEVICE_TYPE && !seen.has(d.deviceId) && seen.add(d.deviceId));
     } catch (err) {
-      this.log.error('Failed to fetch device list:', (err as Error).message);
+      this.log.error('Failed to fetch device list:', errorMessage(err));
       return;
     }
 
     this.log.info(`Found ${devices.length} LG AC device(s)`);
+    if (devices.length > MAX_DEVICES) {
+      this.log.warn(`Only the first ${MAX_DEVICES} devices are set up.`);
+      devices = devices.slice(0, MAX_DEVICES);
+    }
 
     for (const device of devices) {
-      const uuid = this.api.hap.uuid.generate(device.deviceId);
-      const existingAccessory = this.cachedAccessories.get(uuid);
-      const accessory = existingAccessory
-        ?? new this.api.platformAccessory(device.alias || device.deviceId, uuid);
-
-      // 0.1.8-beta.1 set this to AIR_CONDITIONER. The category is persisted in the
-      // accessory cache, so restoring the previous behaviour means writing it back
-      // rather than merely no longer assigning it.
-      accessory.category = Categories.OTHER;
-      accessory.context['device'] = device;
-
-      // Fetch the profile so the accessory only exposes supported features.
-      // On failure we pass no profile and the accessory exposes everything.
-      let profile: Record<string, unknown> | undefined;
+      // One device failing to set up must not take the others (or Homebridge) down.
       try {
-        profile = await this.thinqApi.getDeviceProfile(device.deviceId);
-        // The profile is the ground truth for which features a model supports, and
-        // it differs between model variants we can't test against. Dumping it at
-        // debug level turns "feature X is missing" reports into a one-round answer.
-        this.log.debug(
-          `[${device.alias}] Profile (${device.deviceType}/${device.modelName}): `
-          + JSON.stringify(profile),
-        );
+        await this.setUpDevice(device);
       } catch (err) {
-        this.log.warn(
-          `[${device.alias}] Profile fetch failed, exposing all features:`, (err as Error).message,
-        );
+        this.log.error(`[${device.alias || device.deviceId}] Setup failed:`, errorMessage(err));
       }
-
-      const acAccessory = new AirConditionerAccessory(this, accessory, device, profile);
-      this.deviceAccessories.set(device.deviceId, acAccessory);
-
-      if (existingAccessory) {
-        this.api.updatePlatformAccessories([existingAccessory]);
-      } else {
-        this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
-        this.cachedAccessories.set(uuid, accessory);
-      }
-
-      this.log.info(`[${device.alias}] Registered`);
     }
   }
 
+  private async setUpDevice(device: DeviceInfo) {
+    const uuid = this.api.hap.uuid.generate(device.deviceId);
+    const existingAccessory = this.cachedAccessories.get(uuid);
+    const accessory = existingAccessory
+      ?? new this.api.platformAccessory(device.alias || device.deviceId, uuid);
+
+    // 0.1.8-beta.1 set this to AIR_CONDITIONER. The category is persisted in the
+    // accessory cache, so restoring the previous behaviour means writing it back
+    // rather than merely no longer assigning it.
+    accessory.category = Categories.OTHER;
+    accessory.context['device'] = device;
+
+    // Fetch the profile so the accessory only exposes supported features.
+    // On failure we pass no profile and the accessory exposes everything.
+    let profile: Record<string, unknown> | undefined;
+    try {
+      profile = await this.thinqApi.getDeviceProfile(device.deviceId);
+      // The profile is the ground truth for which features a model supports, and
+      // it differs between model variants we can't test against. Dumping it at
+      // debug level turns "feature X is missing" reports into a one-round answer.
+      this.log.debug(
+        `[${device.alias}] Profile (${device.deviceType}/${device.modelName}): `
+        + JSON.stringify(profile),
+      );
+    } catch (err) {
+      this.log.warn(
+        `[${device.alias}] Profile fetch failed, exposing all features:`, errorMessage(err),
+      );
+    }
+
+    const acAccessory = new AirConditionerAccessory(this, accessory, device, profile);
+    this.deviceAccessories.set(device.deviceId, acAccessory);
+
+    if (existingAccessory) {
+      this.api.updatePlatformAccessories([existingAccessory]);
+    } else {
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+      this.cachedAccessories.set(uuid, accessory);
+    }
+
+    this.log.info(`[${device.alias}] Registered`);
+  }
+
   private async pollAllDevices() {
+    // A slow round must not overlap the next one and pile up requests.
+    if (this.polling) {
+      return;
+    }
+    this.polling = true;
+    try {
+      await this.pollRound();
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private async pollRound() {
     const now = Date.now();
     for (const [deviceId, accessory] of this.deviceAccessories) {
       const state = this.backoff.get(deviceId);
@@ -144,7 +205,7 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
 
   private handlePollError(deviceId: string, err: unknown) {
     const status = httpStatus(err);
-    const message = (err as Error).message;
+    const message = errorMessage(err);
 
     // Transient failures (rate limiting, 5xx, network errors) back off instead of
     // hammering the API; anything else is a hard error we surface immediately.

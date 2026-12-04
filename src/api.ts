@@ -1,7 +1,15 @@
 import axios, { AxiosInstance } from 'axios';
 import { v4 as uuidv4 } from 'uuid';
+import { cleanText } from './sanitize';
 
 const API_KEY = 'v6GFvkweNo7DK7yD3ylIZ9w52aKBU0eJ7wLXkSR3';
+
+// A hung request must not stall polling forever, and no legitimate ThinQ response
+// comes anywhere near 1 MiB.
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_BODY_BYTES = 1024 * 1024;
+// Longest LG response body we copy into a log line.
+const MAX_LOGGED_BODY_CHARS = 1_000;
 
 // Country-to-region mapping as defined by LG's official SDK
 // (thinq-connect/pythinqconnect, thinqconnect/country.py). Every other country uses EIC.
@@ -44,8 +52,14 @@ export function httpStatus(err: unknown): number | undefined {
 export function controlErrorDetail(err: unknown): string {
   const status = httpStatus(err);
   const data = axios.isAxiosError(err) ? err.response?.data : undefined;
-  const body = data !== undefined ? ` body=${JSON.stringify(data)}` : '';
-  return `${status ?? 'network error'}: ${(err as Error).message}${body}`;
+  const body = data !== undefined
+    ? ` body=${truncate(JSON.stringify(data) ?? String(data), MAX_LOGGED_BODY_CHARS)}`
+    : '';
+  return `${status ?? 'network error'}: ${cleanText((err as Error)?.message, 300)}${body}`;
+}
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…(truncated)` : text;
 }
 
 /**
@@ -86,6 +100,12 @@ export class ThinQApi {
   constructor(accessToken: string, countryCode: string, clientId: string) {
     this.http = axios.create({
       baseURL: regionUrl(countryCode),
+      timeout: REQUEST_TIMEOUT_MS,
+      // The ThinQ API never redirects; refusing to follow keeps the bearer token
+      // from ever being sent anywhere but the LG host chosen above.
+      maxRedirects: 0,
+      maxContentLength: MAX_BODY_BYTES,
+      maxBodyLength: MAX_BODY_BYTES,
       headers: {
         'Authorization': `Bearer ${accessToken}`,
         'x-country': countryCode,
@@ -101,22 +121,38 @@ export class ThinQApi {
 
   async getDevices(): Promise<DeviceInfo[]> {
     const res = await this.http.get('/devices', { headers: this.h() });
-    const items = (res.data?.response ?? []) as Record<string, unknown>[];
-    return items.map(d => {
-      const info = d['deviceInfo'] as Record<string, unknown>;
-      return {
-        deviceId: d['deviceId'] as string,
-        deviceType: (info['deviceType'] as string | undefined) ?? '',
-        modelName: (info['modelName'] as string | undefined) ?? '',
-        alias: (info['alias'] as string | undefined) ?? '',
-        reportable: (info['reportable'] as boolean | undefined) ?? true,
-      };
-    });
+    const items: unknown = res.data?.response;
+    if (!Array.isArray(items)) {
+      return [];
+    }
+    const devices: DeviceInfo[] = [];
+    for (const d of items) {
+      if (!d || typeof d !== 'object') {
+        continue;
+      }
+      const rec = d as Record<string, unknown>;
+      const deviceId = rec['deviceId'];
+      // The id becomes part of request paths and the accessory UUID, so anything
+      // that isn't a plain, non-empty string is dropped rather than repaired.
+      if (typeof deviceId !== 'string' || deviceId === '' || cleanText(deviceId, 256) !== deviceId) {
+        continue;
+      }
+      const rawInfo = rec['deviceInfo'];
+      const info = (rawInfo && typeof rawInfo === 'object' ? rawInfo : {}) as Record<string, unknown>;
+      devices.push({
+        deviceId,
+        deviceType: cleanText(info['deviceType']),
+        modelName: cleanText(info['modelName']),
+        alias: cleanText(info['alias']),
+        reportable: typeof info['reportable'] === 'boolean' ? info['reportable'] : true,
+      });
+    }
+    return devices;
   }
 
   async getDeviceStatus(deviceId: string): Promise<Record<string, unknown>> {
-    const res = await this.http.get(`/devices/${deviceId}/state`, { headers: this.h() });
-    return (res.data?.response ?? {}) as Record<string, unknown>;
+    const res = await this.http.get(`/devices/${encodeURIComponent(deviceId)}/state`, { headers: this.h() });
+    return asRecord(res.data?.response);
   }
 
   /**
@@ -126,13 +162,20 @@ export class ThinQApi {
    * never send control commands (e.g. swing) that LG rejects with an error.
    */
   async getDeviceProfile(deviceId: string): Promise<Record<string, unknown>> {
-    const res = await this.http.get(`/devices/${deviceId}/profile`, { headers: this.h() });
-    return (res.data?.response ?? {}) as Record<string, unknown>;
+    const res = await this.http.get(`/devices/${encodeURIComponent(deviceId)}/profile`, { headers: this.h() });
+    return asRecord(res.data?.response);
   }
 
   async controlDevice(deviceId: string, body: Record<string, unknown>): Promise<void> {
     // Control is user-initiated and low-volume, so retry transient failures (e.g. LG
     // rate-limiting with 416/429) instead of surfacing them to HomeKit as "No Response".
-    await withRetry(() => this.http.post(`/devices/${deviceId}/control`, body, { headers: this.h() }));
+    await withRetry(() => this.http.post(`/devices/${encodeURIComponent(deviceId)}/control`, body, { headers: this.h() }));
   }
+}
+
+/** Returns `value` if it is a plain JSON object, otherwise an empty object. */
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
 }
