@@ -30,3 +30,20 @@ updates:
       - dependency-name: "homebridge"
         update-types:
           - "version-update:semver-patch"
+
+  # Workflows pin actions by commit SHA; without this entry those pins would
+  # never be bumped, not even for security fixes.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "dev"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    labels:
+      - "dependencies"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
