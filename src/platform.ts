@@ -11,6 +11,7 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 import { PLUGIN_NAME, PLATFORM_NAME } from './settings';
 import { AirConditionerAccessory } from './accessory';
+import { MatterAirConditionerAccessory, isMatterEnabled } from './matter';
 import { ThinQApi, DeviceInfo, httpStatus, isTransient } from './api';
 import { cleanText } from './sanitize';
 
@@ -165,6 +166,16 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
     } else {
       this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
       this.cachedAccessories.set(uuid, accessory);
+    }
+
+    if (isMatterEnabled(this.api)) {
+      try {
+        const matterAc = new MatterAirConditionerAccessory(this, acAccessory, device);
+        await matterAc.register();
+        this.log.info(`[${device.alias}] Registered Matter RoomAirConditioner accessory`);
+      } catch (err) {
+        this.log.error(`[${device.alias}] Matter setup failed:`, errorMessage(err));
+      }
     }
 
     this.log.info(`[${device.alias}] Registered`);

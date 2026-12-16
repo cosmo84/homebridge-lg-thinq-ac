@@ -17,7 +17,7 @@ import {
   windStrengthMinStep,
 } from './settings';
 
-interface AcState {
+export interface AcState {
   isOn: boolean;
   mode: string;
   /** Last HEAT/COOL/AUTO selection. Distinct from `mode`, which the device may
@@ -31,7 +31,7 @@ interface AcState {
 }
 
 /** Writable bounds of a `type: "range"` profile field. */
-interface TempRange {
+export interface TempRange {
   min: number;
   max: number;
   step: number;
@@ -44,7 +44,7 @@ interface TempRange {
  * the whole accessory into "No Response" in HomeKit. When no profile is
  * available we fall back to exposing everything, matching prior behaviour.
  */
-interface Capabilities {
+export interface Capabilities {
   hasProfile: boolean;
   /**
    * The windDirection field HomeKit's single SwingMode toggle drives, or
@@ -67,6 +67,7 @@ export class AirConditionerAccessory {
   private readonly service: Service;
   private readonly caps: Capabilities;
   private readonly windStrengthPct: Record<string, number>;
+  private readonly stateListeners: Array<(state: Readonly<AcState>) => void> = [];
   /** Chains sendControl() calls so only one is ever in flight — see sendControl(). */
   private controlQueue: Promise<void> = Promise.resolve();
   private state: AcState = {
@@ -115,10 +116,7 @@ export class AirConditionerAccessory {
       )
       .onSet(async (value: CharacteristicValue) => {
         const active = this.requireOneOf(value, [Characteristic.Active.INACTIVE, Characteristic.Active.ACTIVE]);
-        this.state.isOn = active === Characteristic.Active.ACTIVE;
-        await this.sendControl('Power', {
-          operation: { airConOperationMode: this.state.isOn ? AC_OPERATION.ON : AC_OPERATION.OFF },
-        });
+        await this.setPower(active === Characteristic.Active.ACTIVE);
       });
 
     this.service.getCharacteristic(Characteristic.CurrentHeaterCoolerState)
@@ -140,19 +138,13 @@ export class AirConditionerAccessory {
             Characteristic.TargetHeaterCoolerState.COOL,
           ],
         );
+        let mode: string;
         switch (target) {
-          case Characteristic.TargetHeaterCoolerState.HEAT: this.state.mode = AC_MODE.HEAT; break;
-          case Characteristic.TargetHeaterCoolerState.AUTO: this.state.mode = AC_MODE.AUTO; break;
-          default: this.state.mode = AC_MODE.COOL;
+          case Characteristic.TargetHeaterCoolerState.HEAT: mode = AC_MODE.HEAT; break;
+          case Characteristic.TargetHeaterCoolerState.AUTO: mode = AC_MODE.AUTO; break;
+          default: mode = AC_MODE.COOL;
         }
-        this.state.lastConventionalMode = this.state.mode;
-        await this.sendControl('Mode', {
-          airConJobMode: { currentJobMode: this.state.mode },
-        });
-        this.applyTempRangeProps(this.state.mode);
-        this.service.updateCharacteristic(
-          Characteristic.CurrentHeaterCoolerState, this.currentHcState(),
-        );
+        await this.setMode(mode);
       });
 
     this.service.getCharacteristic(Characteristic.CurrentTemperature)
@@ -167,10 +159,7 @@ export class AirConditionerAccessory {
         .onGet(() => this.state.targetTempC)
         .onSet(async (value: CharacteristicValue) => {
           const temp = this.requireInRange(value, thresholdChar.props.minValue, thresholdChar.props.maxValue);
-          this.state.targetTempC = temp;
-          await this.sendControl('Temperature', {
-            temperature: { targetTemperature: temp },
-          });
+          await this.setTargetTemperature(temp);
         });
     }
 
@@ -198,10 +187,7 @@ export class AirConditionerAccessory {
         .onGet(() => this.windStrengthPctOf(this.state.windStrength))
         .onSet(async (value: CharacteristicValue) => {
           const strength = pctToWindStrength(this.requireInRange(value, 0, 100), this.windStrengthPct);
-          this.state.windStrength = strength;
-          await this.sendControl('WindStrength', {
-            airFlow: { windStrength: strength },
-          });
+          await this.setWindStrength(strength);
         });
     } else {
       this.removeCharacteristicIfPresent(Characteristic.RotationSpeed);
@@ -229,6 +215,96 @@ export class AirConditionerAccessory {
     }
 
     this.refreshState();
+  }
+
+  getState(): Readonly<AcState> {
+    return { ...this.state };
+  }
+
+  getCapabilities(): Readonly<Capabilities> {
+    return this.caps;
+  }
+
+  getWindStrengthPctTable(): Readonly<Record<string, number>> {
+    return this.windStrengthPct;
+  }
+
+  getTempRangeForMode(mode: string): { minValue: number; maxValue: number; minStep: number } {
+    return this.tempRangeForMode(mode);
+  }
+
+  onStateChange(listener: (state: Readonly<AcState>) => void) {
+    this.stateListeners.push(listener);
+  }
+
+  private notifyStateListeners() {
+    const snapshot = this.getState();
+    for (const listener of this.stateListeners) {
+      listener(snapshot);
+    }
+  }
+
+  async setPower(isOn: boolean): Promise<void> {
+    const { Characteristic } = this.platform;
+    this.state.isOn = isOn;
+    await this.sendControl('Power', {
+      operation: { airConOperationMode: this.state.isOn ? AC_OPERATION.ON : AC_OPERATION.OFF },
+    });
+    this.service.updateCharacteristic(
+      Characteristic.Active,
+      this.state.isOn ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE,
+    );
+    this.service.updateCharacteristic(
+      Characteristic.CurrentHeaterCoolerState, this.currentHcState(),
+    );
+    this.notifyStateListeners();
+  }
+
+  async setMode(mode: string): Promise<void> {
+    const { Characteristic } = this.platform;
+    this.state.mode = mode;
+    const isConventional = mode === AC_MODE.HEAT || mode === AC_MODE.COOL || mode === AC_MODE.AUTO;
+    if (isConventional) {
+      this.state.lastConventionalMode = mode;
+    }
+    await this.sendControl('Mode', {
+      airConJobMode: { currentJobMode: this.state.mode },
+    });
+    if (isConventional) {
+      this.service.updateCharacteristic(
+        Characteristic.TargetHeaterCoolerState, this.targetModeCharValue(mode),
+      );
+      this.applyTempRangeProps(mode);
+    }
+    this.service.updateCharacteristic(
+      Characteristic.CurrentHeaterCoolerState, this.currentHcState(),
+    );
+    this.notifyStateListeners();
+  }
+
+  async setTargetTemperature(tempC: number): Promise<void> {
+    const { Characteristic } = this.platform;
+    this.state.targetTempC = tempC;
+    await this.sendControl('Temperature', {
+      temperature: { targetTemperature: tempC },
+    });
+    this.service.updateCharacteristic(Characteristic.CoolingThresholdTemperature, tempC);
+    this.service.updateCharacteristic(Characteristic.HeatingThresholdTemperature, tempC);
+    this.notifyStateListeners();
+  }
+
+  async setWindStrength(strength: string): Promise<void> {
+    const { Characteristic } = this.platform;
+    this.state.windStrength = strength;
+    await this.sendControl('WindStrength', {
+      airFlow: { windStrength: strength },
+    });
+    if (this.service.testCharacteristic(Characteristic.RotationSpeed)) {
+      this.service.updateCharacteristic(
+        Characteristic.RotationSpeed, this.windStrengthPctOf(strength),
+      );
+    }
+    this.notifyStateListeners();
   }
 
   /**
@@ -438,6 +514,7 @@ export class AirConditionerAccessory {
           : Characteristic.SwingMode.SWING_DISABLED,
       );
     }
+    this.notifyStateListeners();
   }
 }
 

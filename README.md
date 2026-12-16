@@ -49,6 +49,14 @@ Restart Homebridge after saving the configuration. Your air conditioners will ap
 Which of these appear depends on the device: the plugin reads each unit's profile
 on startup and only exposes what that unit actually supports.
 
+## Matter Support (Homebridge v2.x)
+
+When Matter is enabled in Homebridge (or on the plugin's child bridge), each air conditioner is also exposed as a Matter **Room Air Conditioner** (`OnOff`, `Thermostat`, and optional `FanControl` clusters):
+
+- Capabilities (Cooling / Heating / Auto, temperature bounds, and fan speeds) are derived from the same LG ThinQ device profile.
+- Supports `Cool`, `Heat`, `Auto`, `Dry` (`AIR_DRY`), and `FanOnly` (`FAN`) modes when reported writable by the unit *(note: which modes appear in the UI depends on your Matter controller, e.g. Apple Home currently displays Off / Cool / Heat / Auto)*.
+- Shares the same per-device serialized control queue with HomeKit (HAP), so both can run side-by-side safely. Homebridge v1.8.x and HAP-only installations are unaffected.
+
 ## How It Works
 
 The plugin polls the LG ThinQ Connect API every 60 seconds to sync device state to HomeKit. Commands sent from HomeKit are forwarded to LG immediately, one at a time per device — LG's API rejects overlapping control requests, which a HomeKit Scene would otherwise trigger by setting several characteristics at once.
