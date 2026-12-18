@@ -20,6 +20,12 @@
         "type": "string",
         "default": "DE",
         "description": "Two-letter country code (e.g. DE, US, KR)"
+      },
+      "enableMatter": {
+        "title": "Enable Matter Support (Homebridge v2.x)",
+        "type": "boolean",
+        "default": false,
+        "description": "Expose air conditioners as Matter Room Air Conditioner accessories when Matter is enabled in Homebridge. Off by default so units are not duplicated alongside HomeKit (HAP)."
       }
     },
     "required": [
