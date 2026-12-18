@@ -56,6 +56,7 @@ Matter support is **opt-in** (disabled by default) so existing users running HAP
 
 - Capabilities (Cooling / Heating / Auto, temperature bounds, and fan speeds) are derived from the same LG ThinQ device profile.
 - Supports `Cool`, `Heat`, `Auto`, `Dry` (`AIR_DRY`), and `FanOnly` (`FAN`) modes when reported writable by the unit *(note: which modes appear in the UI depends on your Matter controller, e.g. Apple Home currently displays Off / Cool / Heat / Auto)*.
+- **Auto mode setpoint:** LG units have a single target temperature while Matter's Auto mode uses separate heating and cooling setpoints. With a deadband of 0, a range set in a Matter controller (for example 20–24 °C) becomes one LG target temperature, and after the next sync both setpoints show that single value.
 - Shares the same per-device serialized control queue with HomeKit (HAP), so both can run side-by-side safely. Homebridge v1.8.x and HAP-only installations are unaffected.
 
 ## How It Works
