@@ -124,6 +124,34 @@ test('writable wind strength without any known value exposes no speed control', 
   assert.equal(service.testCharacteristic(C.RotationSpeed), false);
 });
 
+// HAP snaps RotationSpeed to multiples of minStep and caps it at the last
+// multiple below maxValue. With six speeds a 17-step slider ended at 85, so
+// AUTO (100) could neither be shown nor selected from HomeKit.
+test('every named wind strength survives a HomeKit round trip', async () => {
+  const sixSpeeds = { property: { airFlow: { windStrength: {
+    mode: ['r', 'w'], value: { w: ['LOW', 'LOW_MID', 'MID', 'MID_HIGH', 'HIGH', 'AUTO'] },
+  } } } };
+  const cases = [
+    ['four speeds (real profile)', realProfile, ['LOW', 'MID', 'HIGH', 'AUTO']],
+    ['six speeds', sixSpeeds, ['LOW', 'LOW_MID', 'MID', 'MID_HIGH', 'HIGH', 'AUTO']],
+    ['no profile (all speeds exposed)', undefined, ['LOW', 'LOW_MID', 'MID', 'MID_HIGH', 'HIGH', 'AUTO']],
+  ];
+  for (const [label, profile, speeds] of cases) {
+    const { ac, service, sent } = mkAccessory(profile);
+    const speed = service.getCharacteristic(C.RotationSpeed);
+    const warnings = [];
+    speed.on('characteristic-warning', (_type, message) => warnings.push(message));
+    for (const name of speeds) {
+      ac.updateState({ airFlow: { windStrength: name } });
+      // What HomeKit shows for this speed, sent back as a controller would.
+      await controllerSet(service, C.RotationSpeed, speed.value);
+      await tick();
+      assert.deepEqual(sent.at(-1), { airFlow: { windStrength: name } }, `${label}: ${name} shown as ${speed.value}`);
+    }
+    assert.deepEqual(warnings, [], `${label}: HAP had to correct a value`);
+  }
+});
+
 // Deterministic fuzzing of profile and state data from the ThinQ API.
 test('fuzz: random profiles and states keep HomeKit values sane', async () => {
   let seed = 1337;

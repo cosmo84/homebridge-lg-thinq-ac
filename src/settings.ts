@@ -84,8 +84,13 @@ export function pctToWindStrength(pct: number, table: Record<string, number>): A
  * The RotationSpeed minStep that makes HomeKit's slider snap to exactly the named
  * speeds in `table` (e.g. 25 for a four-step device), so a drag always lands on a
  * real speed instead of an in-between value we'd have to round anyway.
+ *
+ * Rounded down: HAP caps the slider at the last multiple of minStep that fits in
+ * maxValue (100). Six speeds rounded up to a step of 17 ended the slider at 85,
+ * so the top speed (AUTO, 100) could neither be shown nor selected. A step of 16
+ * ends it at 96, which still snaps to AUTO.
  */
 export function windStrengthMinStep(table: Record<string, number>): number {
   const count = Object.keys(table).length;
-  return count > 0 ? Math.round(100 / count) : 1;
+  return count > 0 ? Math.floor(100 / count) : 1;
 }
