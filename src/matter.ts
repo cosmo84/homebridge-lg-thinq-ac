@@ -43,8 +43,13 @@ const FAN_MODE_SEQUENCE = {
   OFF_LOW_HIGH_AUTO: 3,
 } as const;
 
-/** Minimum deadband between heat and cool setpoints when AutoMode is enabled (0.1 °C units). */
-const AUTO_DEADBAND_DECI_C = 10; // 1.0 °C
+/**
+ * Minimum deadband between heat and cool setpoints when AutoMode is enabled (0.1 °C units).
+ * LG ThinQ exposes a single target temperature rather than separate heat/cool bands; 0 is
+ * valid in Matter (0..127), keeps both setpoints equal to the real LG target, and avoids
+ * matter.js lowering maxHeatSetpointLimit below maxCoolSetpointLimit at startup.
+ */
+const AUTO_DEADBAND_DECI_C = 0;
 
 type MatterAPI = NonNullable<API['matter']>;
 
@@ -95,6 +100,7 @@ export class MatterAirConditionerAccessory {
   private readonly supportsFan: boolean;
   private readonly supportsFanAuto: boolean;
   private readonly fanModeSequence: number;
+  private readonly syncingAttributes = new Map<string, unknown>();
   private registered = false;
 
   constructor(
@@ -193,7 +199,7 @@ export class MatterAirConditionerAccessory {
   private buildInitialClusters(state: Readonly<AcState>): Record<string, Record<string, unknown>> {
     const coolRange = this.ac.getTempRangeForMode(AC_MODE.COOL);
     const heatRange = this.ac.getTempRangeForMode(AC_MODE.HEAT);
-    const { coolSetpoint, heatSetpoint } = this.computeSetpoints(state.targetTempC, coolRange, heatRange);
+    const { coolSetpoint, heatSetpoint } = this.computeSetpoints(state, coolRange, heatRange);
 
     const thermostat: Record<string, unknown> = {
       localTemperature: toMatterTemp(state.currentTempC),
@@ -262,14 +268,10 @@ export class MatterAirConditionerAccessory {
           await this.handleSystemModeChange(systemMode);
         },
         occupiedCoolingSetpointChange: async ({ occupiedCoolingSetpoint }: { occupiedCoolingSetpoint: number }) => {
-          const range = this.ac.getTempRangeForMode(AC_MODE.COOL);
-          const tempC = fromMatterTemp(occupiedCoolingSetpoint, range);
-          await this.ac.setTargetTemperature(tempC);
+          await this.handleCoolingSetpointChange(occupiedCoolingSetpoint);
         },
         occupiedHeatingSetpointChange: async ({ occupiedHeatingSetpoint }: { occupiedHeatingSetpoint: number }) => {
-          const range = this.ac.getTempRangeForMode(AC_MODE.HEAT);
-          const tempC = fromMatterTemp(occupiedHeatingSetpoint, range);
-          await this.ac.setTargetTemperature(tempC);
+          await this.handleHeatingSetpointChange(occupiedHeatingSetpoint);
         },
         setpointRaiseLower: async ({ amount }: { mode: number; amount: number }) => {
           const state = this.ac.getState();
@@ -290,11 +292,7 @@ export class MatterAirConditionerAccessory {
           await this.handleFanModeChange(fanMode);
         },
         percentSettingChange: async ({ percentSetting }: { percentSetting: number | null }) => {
-          if (percentSetting == null || percentSetting <= 0) {
-            return;
-          }
-          const strength = pctToWindStrength(clamp(percentSetting, 0, 100), this.windStrengthPct);
-          await this.ac.setWindStrength(strength);
+          await this.handlePercentSettingChange(percentSetting);
         },
       };
     }
@@ -302,7 +300,40 @@ export class MatterAirConditionerAccessory {
     return handlers;
   }
 
+  private isSyncEcho(cluster: string, attr: string, value: unknown): boolean {
+    const key = `${cluster}.${attr}`;
+    return this.syncingAttributes.has(key) && this.syncingAttributes.get(key) === value;
+  }
+
+  private async updateClusterState(
+    cluster: string,
+    attributes: Record<string, unknown>,
+  ): Promise<void> {
+    const entries = Object.entries(attributes);
+    for (const [key, value] of entries) {
+      this.syncingAttributes.set(`${cluster}.${key}`, value);
+    }
+    try {
+      await this.matter.updateAccessoryState(this.uuid, cluster, attributes);
+    } finally {
+      for (const [key, value] of entries) {
+        const fullKey = `${cluster}.${key}`;
+        if (this.syncingAttributes.get(fullKey) === value) {
+          this.syncingAttributes.delete(fullKey);
+        }
+      }
+    }
+  }
+
   private async handleSystemModeChange(systemMode: number): Promise<void> {
+    if (this.isSyncEcho('thermostat', 'systemMode', systemMode)) {
+      return;
+    }
+    const state = this.ac.getState();
+    if (systemMode === this.stateToSystemMode(state)) {
+      return;
+    }
+
     if (systemMode === SYSTEM_MODE.OFF) {
       await this.ac.setPower(false);
       return;
@@ -313,7 +344,7 @@ export class MatterAirConditionerAccessory {
       throw new Error(`Unsupported Matter systemMode: ${systemMode}`);
     }
 
-    if (!this.ac.getState().isOn) {
+    if (!state.isOn) {
       await this.ac.setPower(true);
     }
     if (this.ac.getState().mode !== lgMode) {
@@ -321,12 +352,76 @@ export class MatterAirConditionerAccessory {
     }
   }
 
+  private async handleCoolingSetpointChange(occupiedCoolingSetpoint: number): Promise<void> {
+    if (this.isSyncEcho('thermostat', 'occupiedCoolingSetpoint', occupiedCoolingSetpoint)) {
+      return;
+    }
+    const state = this.ac.getState();
+    // Do not forward changes to the inactive mode's setpoint to LG.
+    if (this.supportsHeat && state.isOn && state.mode === AC_MODE.HEAT) {
+      return;
+    }
+    const coolRange = this.ac.getTempRangeForMode(AC_MODE.COOL);
+    const heatRange = this.ac.getTempRangeForMode(AC_MODE.HEAT);
+    const { coolSetpoint } = this.computeSetpoints(state, coolRange, heatRange);
+    const tempC = fromMatterTemp(occupiedCoolingSetpoint, coolRange);
+    if (occupiedCoolingSetpoint === coolSetpoint || tempC === state.targetTempC) {
+      return;
+    }
+    await this.ac.setTargetTemperature(tempC);
+  }
+
+  private async handleHeatingSetpointChange(occupiedHeatingSetpoint: number): Promise<void> {
+    if (this.isSyncEcho('thermostat', 'occupiedHeatingSetpoint', occupiedHeatingSetpoint)) {
+      return;
+    }
+    const state = this.ac.getState();
+    // Do not forward changes to the inactive mode's setpoint to LG.
+    if (this.supportsCool && state.isOn && state.mode === AC_MODE.COOL) {
+      return;
+    }
+    const coolRange = this.ac.getTempRangeForMode(AC_MODE.COOL);
+    const heatRange = this.ac.getTempRangeForMode(AC_MODE.HEAT);
+    const { heatSetpoint } = this.computeSetpoints(state, coolRange, heatRange);
+    const tempC = fromMatterTemp(occupiedHeatingSetpoint, heatRange);
+    if (occupiedHeatingSetpoint === heatSetpoint || tempC === state.targetTempC) {
+      return;
+    }
+    await this.ac.setTargetTemperature(tempC);
+  }
+
   private async handleFanModeChange(fanMode: number): Promise<void> {
-    if (fanMode === FAN_MODE.OFF) {
+    if (this.isSyncEcho('fanControl', 'fanMode', fanMode) || fanMode === FAN_MODE.OFF) {
+      return;
+    }
+    const state = this.ac.getState();
+    // Ignore values that already match the unit's mapped fan mode (this also prevents
+    // intermediate LG speeds like LOW_MID / MID_HIGH from being overwritten with LOW / MID).
+    if (fanMode === this.stateToFanMode(state)) {
       return;
     }
     const strength = this.matterFanModeToLg(fanMode);
-    if (!strength) {
+    if (!strength || strength === state.windStrength) {
+      return;
+    }
+    await this.ac.setWindStrength(strength);
+  }
+
+  private async handlePercentSettingChange(percentSetting: number | null): Promise<void> {
+    if (
+      this.isSyncEcho('fanControl', 'percentSetting', percentSetting)
+      || percentSetting == null
+      || percentSetting <= 0
+    ) {
+      return;
+    }
+    const state = this.ac.getState();
+    const expectedPct = state.isOn ? this.windStrengthPctOf(state.windStrength) : 0;
+    if (percentSetting === expectedPct) {
+      return;
+    }
+    const strength = pctToWindStrength(clamp(percentSetting, 0, 100), this.windStrengthPct);
+    if (strength === state.windStrength) {
       return;
     }
     await this.ac.setWindStrength(strength);
@@ -338,11 +433,11 @@ export class MatterAirConditionerAccessory {
     }
 
     try {
-      await this.matter.updateAccessoryState(this.uuid, 'onOff', { onOff: state.isOn });
+      await this.updateClusterState('onOff', { onOff: state.isOn });
 
       const coolRange = this.ac.getTempRangeForMode(AC_MODE.COOL);
       const heatRange = this.ac.getTempRangeForMode(AC_MODE.HEAT);
-      const { coolSetpoint, heatSetpoint } = this.computeSetpoints(state.targetTempC, coolRange, heatRange);
+      const { coolSetpoint, heatSetpoint } = this.computeSetpoints(state, coolRange, heatRange);
 
       const thermostatUpdate: Record<string, unknown> = {
         localTemperature: toMatterTemp(state.currentTempC),
@@ -354,11 +449,11 @@ export class MatterAirConditionerAccessory {
       if (this.supportsHeat) {
         thermostatUpdate['occupiedHeatingSetpoint'] = heatSetpoint;
       }
-      await this.matter.updateAccessoryState(this.uuid, 'thermostat', thermostatUpdate);
+      await this.updateClusterState('thermostat', thermostatUpdate);
 
       if (this.supportsFan) {
         const pct = state.isOn ? this.windStrengthPctOf(state.windStrength) : 0;
-        await this.matter.updateAccessoryState(this.uuid, 'fanControl', {
+        await this.updateClusterState('fanControl', {
           fanMode: this.stateToFanMode(state),
           percentSetting: pct,
           percentCurrent: pct,
@@ -377,7 +472,7 @@ export class MatterAirConditionerAccessory {
   }
 
   private computeSetpoints(
-    targetTempC: number,
+    state: Readonly<AcState>,
     coolRange: { minValue: number; maxValue: number },
     heatRange: { minValue: number; maxValue: number },
   ): { coolSetpoint: number; heatSetpoint: number } {
@@ -386,15 +481,24 @@ export class MatterAirConditionerAccessory {
     const minHeat = toMatterTemp(heatRange.minValue);
     const maxHeat = toMatterTemp(heatRange.maxValue);
 
-    let coolSetpoint = clamp(toMatterTemp(targetTempC), minCool, maxCool);
-    let heatSetpoint = clamp(toMatterTemp(targetTempC), minHeat, maxHeat);
+    let coolSetpoint = clamp(toMatterTemp(state.targetTempC), minCool, maxCool);
+    let heatSetpoint = clamp(toMatterTemp(state.targetTempC), minHeat, maxHeat);
 
     if (this.supportsAuto) {
       const deadBand = AUTO_DEADBAND_DECI_C * 10; // 0.01 °C units
       if (heatSetpoint > coolSetpoint - deadBand) {
-        if (heatSetpoint - deadBand >= minHeat) {
+        // Keep the active mode's setpoint equal to the real LG target and adjust only the inactive one.
+        if (state.mode === AC_MODE.HEAT) {
+          if (heatSetpoint + deadBand <= maxCool) {
+            coolSetpoint = heatSetpoint + deadBand;
+          } else {
+            coolSetpoint = maxCool;
+            heatSetpoint = Math.max(minHeat, coolSetpoint - deadBand);
+          }
+        } else if (coolSetpoint - deadBand >= minHeat) {
           heatSetpoint = coolSetpoint - deadBand;
         } else {
+          heatSetpoint = minHeat;
           coolSetpoint = Math.min(maxCool, heatSetpoint + deadBand);
         }
       }

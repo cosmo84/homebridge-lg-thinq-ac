@@ -45,6 +45,7 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
   private pollTimer?: ReturnType<typeof setInterval>;
   private polling = false;
   private readonly configValid: boolean;
+  private readonly matterEnabled: boolean;
 
   constructor(
     public readonly log: Logger,
@@ -53,6 +54,7 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
   ) {
     this.Service = api.hap.Service;
     this.Characteristic = api.hap.Characteristic;
+    this.matterEnabled = config['enableMatter'] === true;
 
     const rawToken = config['accessToken'];
     const accessToken = typeof rawToken === 'string' ? rawToken.trim() : '';
@@ -168,7 +170,7 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
       this.cachedAccessories.set(uuid, accessory);
     }
 
-    if (isMatterEnabled(this.api)) {
+    if (this.matterEnabled && isMatterEnabled(this.api)) {
       try {
         const matterAc = new MatterAirConditionerAccessory(this, acAccessory, device);
         await matterAc.register();
