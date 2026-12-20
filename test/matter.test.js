@@ -413,3 +413,34 @@ test('Matter support is opt-in via enableMatter config (off by default)', async 
     assert.equal(mock.registered.length, 1);
   }
 });
+
+// enableMatter alone does nothing: Homebridge has a separate Matter switch for
+// each bridge, and turning on only the main bridge leaves a child bridge without it.
+test('enableMatter without Matter on the plugin\'s bridge logs one warning', async (t) => {
+  const device = id => ({
+    deviceId: id, deviceInfo: { alias: id, modelName: 'S3', deviceType: 'DEVICE_AIR_CONDITIONER' },
+  });
+  const srv = await startServer(t, jsonRoutes({ '/devices': { response: [device('dev-a'), device('dev-b')] } }));
+
+  const matterWarnings = async (config, matterApi) => {
+    const { platform, homebridge, log } = mkPlatform(srv.url, { accessToken: TOKEN, countryCode: 'DE', ...config });
+    Object.assign(homebridge, matterApi);
+    await platform.initialize();
+    homebridge.handlers.shutdown?.();
+    return log.lines.filter(line => line.startsWith('W ') && line.includes('Matter'));
+  };
+  const { api: active } = mkMockMatterApi();
+  const inactive = { isMatterEnabled: () => false };
+
+  const warnings = await matterWarnings({ enableMatter: true }, inactive);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /bridge settings/i);
+
+  // Homebridge v1.x has no Matter API at all; there is no switch to point to.
+  const onV1 = await matterWarnings({ enableMatter: true }, {});
+  assert.equal(onV1.length, 1);
+  assert.match(onV1[0], /requires Homebridge v2/);
+
+  assert.deepEqual(await matterWarnings({ enableMatter: true }, active), []);
+  assert.deepEqual(await matterWarnings({}, inactive), []);
+});
