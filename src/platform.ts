@@ -94,12 +94,27 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
   }
 
   private async initialize() {
+    this.warnIfMatterUnavailable();
     await this.discoverDevices();
     if (this.deviceAccessories.size > 0) {
       this.pollTimer = setInterval(() => {
         this.pollAllDevices().catch(err => this.log.error('Polling failed:', errorMessage(err)));
       }, POLL_INTERVAL_MS);
     }
+  }
+
+  /** Without this, `enableMatter` silently does nothing when the plugin's bridge has no Matter. */
+  private warnIfMatterUnavailable() {
+    if (!this.matterEnabled || isMatterEnabled(this.api)) {
+      return;
+    }
+    this.log.warn(
+      typeof this.api.isMatterEnabled === 'function'
+        ? '"Enable Matter Support" is on, but Matter is off for the bridge this plugin runs on. '
+          + 'In the Homebridge UI, open this plugin\'s bridge settings, enable Matter there and restart '
+          + 'Homebridge. If the plugin runs on the main bridge, enable Matter in the Homebridge settings.'
+        : '"Enable Matter Support" is on, but Matter requires Homebridge v2.',
+    );
   }
 
   private async discoverDevices() {

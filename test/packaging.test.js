@@ -23,3 +23,12 @@ test('the compiled plugin loads without resolving the homebridge package', () =>
   `;
   assert.equal(execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', stdio: 'pipe' }), 'function');
 });
+
+// The Homebridge UI reads these keywords. With neither it reports that the plugin
+// has no Matter support; with only supports-matter it turns HomeKit off by default
+// for new child bridges.
+test('package keywords announce both HomeKit and Matter support', () => {
+  const { keywords } = require('../package.json');
+  assert.ok(keywords.includes('supports-matter'));
+  assert.ok(keywords.includes('supports-hap'));
+});
