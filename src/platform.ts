@@ -1,6 +1,5 @@
-import {
+import type {
   API,
-  Categories,
   DynamicPlatformPlugin,
   Logger,
   PlatformAccessory,
@@ -11,6 +10,7 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 import { PLUGIN_NAME, PLATFORM_NAME } from './settings';
 import { AirConditionerAccessory } from './accessory';
+import { MatterAirConditionerAccessory, isMatterEnabled } from './matter';
 import { ThinQApi, DeviceInfo, httpStatus, isTransient } from './api';
 import { cleanText } from './sanitize';
 
@@ -44,6 +44,7 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
   private pollTimer?: ReturnType<typeof setInterval>;
   private polling = false;
   private readonly configValid: boolean;
+  private readonly matterEnabled: boolean;
 
   constructor(
     public readonly log: Logger,
@@ -52,6 +53,7 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
   ) {
     this.Service = api.hap.Service;
     this.Characteristic = api.hap.Characteristic;
+    this.matterEnabled = config['enableMatter'] === true;
 
     const rawToken = config['accessToken'];
     const accessToken = typeof rawToken === 'string' ? rawToken.trim() : '';
@@ -92,12 +94,27 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
   }
 
   private async initialize() {
+    this.warnIfMatterUnavailable();
     await this.discoverDevices();
     if (this.deviceAccessories.size > 0) {
       this.pollTimer = setInterval(() => {
         this.pollAllDevices().catch(err => this.log.error('Polling failed:', errorMessage(err)));
       }, POLL_INTERVAL_MS);
     }
+  }
+
+  /** Without this, `enableMatter` silently does nothing when the plugin's bridge has no Matter. */
+  private warnIfMatterUnavailable() {
+    if (!this.matterEnabled || isMatterEnabled(this.api)) {
+      return;
+    }
+    this.log.warn(
+      typeof this.api.isMatterEnabled === 'function'
+        ? '"Enable Matter Support" is on, but Matter is off for the bridge this plugin runs on. '
+          + 'In the Homebridge UI, open this plugin\'s bridge settings, enable Matter there and restart '
+          + 'Homebridge. If the plugin runs on the main bridge, enable Matter in the Homebridge settings.'
+        : '"Enable Matter Support" is on, but Matter requires Homebridge v2.',
+    );
   }
 
   private async discoverDevices() {
@@ -136,7 +153,7 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
     // 0.1.8-beta.1 set this to AIR_CONDITIONER. The category is persisted in the
     // accessory cache, so restoring the previous behaviour means writing it back
     // rather than merely no longer assigning it.
-    accessory.category = Categories.OTHER;
+    accessory.category = this.api.hap.Categories.OTHER;
     accessory.context['device'] = device;
 
     // Fetch the profile so the accessory only exposes supported features.
@@ -165,6 +182,16 @@ export class LgThinQAcPlatform implements DynamicPlatformPlugin {
     } else {
       this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
       this.cachedAccessories.set(uuid, accessory);
+    }
+
+    if (this.matterEnabled && isMatterEnabled(this.api)) {
+      try {
+        const matterAc = new MatterAirConditionerAccessory(this, acAccessory, device);
+        await matterAc.register();
+        this.log.info(`[${device.alias}] Registered Matter RoomAirConditioner accessory`);
+      } catch (err) {
+        this.log.error(`[${device.alias}] Matter setup failed:`, errorMessage(err));
+      }
     }
 
     this.log.info(`[${device.alias}] Registered`);
